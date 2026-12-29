@@ -103,6 +103,20 @@ void test_nToCrsf()
 // ------------------------------------------------
 // Test the hybrid8 encoding/decoding
 
+// Check the 5 analog bytes are RrLsb: 4x base 801 big-endian, with the low bit of one channel on top
+static void assertRrLsbPacked(uint32_t const *channels, uint8_t nonce, uint8_t const *actual)
+{
+    static const uint8_t CHANNEL_FOR_NONCE[8] = { 2, 1, 2, 3, 0, 2, 3, 0 };
+    TEST_ASSERT_LESS_THAN(8, nonce);
+    uint64_t packed = (channels[CHANNEL_FOR_NONCE[nonce]] - CRSF_CHANNEL_VALUE_1000) & 1;
+    for (unsigned ch = 0; ch < 4; ++ch)
+        packed = packed * 801 + (channels[ch] - CRSF_CHANNEL_VALUE_1000) / 2;
+    uint8_t expected[5];
+    for (unsigned i = 0; i < 5; ++i)
+        expected[i] = packed >> (8 * (4 - i));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, actual, 5);
+}
+
 /* Check the hybrid 8 encoding of a packet for OTA tx
 */
 void test_encodingHybrid8(bool highResChannel)
@@ -148,6 +162,7 @@ void test_encodingHybrid8(bool highResChannel)
         OtaSetHybrid8NextSwitchIndex(3-1);
 
     // encode it
+    OtaNonce = 1;
     OtaUpdateSerializers(smHybridOr16ch, OTA4_PACKET_SIZE);
     OtaPackChannelData(otaPktPtr, ChannelData, false);
 
@@ -156,9 +171,7 @@ void test_encodingHybrid8(bool highResChannel)
     uint8_t header = PACKET_TYPE_RCDATA;
     TEST_ASSERT_EQUAL(header, TXdataBuffer[0]);
 
-    // bytes 1 through 5 are 10 bit packed analog channels representing 998-2012 (CRSF_CHANNEL_VALUE_STD_MIN-CRSF_CHANNEL_VALUE_STD_MAX)
-    uint8_t expected[5] = { 0x4a, 0xd0, 0xfb, 0x49, 0xd2 };
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[1], 5);
+    assertRrLsbPacked(ChannelData, OtaNonce, &TXdataBuffer[1]);
 
     // byte 6 is the switch encoding
     TEST_ASSERT_EQUAL(CRSF_to_BIT(ChannelData[4+0]), TXdataBuffer[6] >> 7);
@@ -235,10 +248,10 @@ void test_decodingHybrid8(uint8_t forceSwitch, uint8_t switchval)
     OtaUnpackChannelData(otaPktPtr, ChannelData);
 
     // compare the unpacked results with the input data
-    TEST_ASSERT_EQUAL(ChannelsIn[0], ChannelData[0]);
-    TEST_ASSERT_EQUAL(ChannelsIn[1], ChannelData[1]);
-    TEST_ASSERT_EQUAL(ChannelsIn[2], ChannelData[2]);
-    TEST_ASSERT_EQUAL(ChannelsIn[3], ChannelData[3]);
+    TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[0], ChannelData[0]);
+    TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[1], ChannelData[1]);
+    TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[2], ChannelData[2]);
+    TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[3], ChannelData[3]);
 
     TEST_ASSERT_EQUAL(ChannelsIn[4+0], ChannelData[4]); // Switch 0 is sent on every packet
     if (forceSwitch == 7)
@@ -426,9 +439,7 @@ void test_encodingHybridWide(uint8_t nonce)
     uint8_t header = PACKET_TYPE_RCDATA;
     TEST_ASSERT_EQUAL(header, TXdataBuffer[0]);
 
-    // bytes 1 through 5 are 10 bit packed analog channels representing 998-2012 (CRSF_CHANNEL_VALUE_STD_MIN-CRSF_CHANNEL_VALUE_STD_MAX)
-    uint8_t expected[5] = { 0x4a, 0xd0, 0xfb, 0x49, 0xd2 };
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[1], 5);
+    assertRrLsbPacked(ChannelsIn, nonce, &TXdataBuffer[1]);
 
     // byte 6 is the switches encoded
     uint8_t switches = TXdataBuffer[6];
@@ -501,10 +512,10 @@ void test_decodingHybridWide(uint8_t nonce, uint8_t forceSwitch, uint16_t forceV
     bool telemResult = OtaUnpackChannelData(otaPktPtr, ChannelData);
 
     // compare the unpacked results with the input data
-    TEST_ASSERT_EQUAL(ChannelsIn[0], ChannelData[0]);
-    TEST_ASSERT_EQUAL(ChannelsIn[1], ChannelData[1]);
-    TEST_ASSERT_EQUAL(ChannelsIn[2], ChannelData[2]);
-    TEST_ASSERT_EQUAL(ChannelsIn[3], ChannelData[3]);
+    TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[0], ChannelData[0]);
+    TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[1], ChannelData[1]);
+    TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[2], ChannelData[2]);
+    TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[3], ChannelData[3]);
 
     // Switch 0 is sent on every packet
     TEST_ASSERT_EQUAL(ChannelData[4], ChannelData[4]);
@@ -761,6 +772,189 @@ void test_decodingHybridWide_AUXX_low()
         test_decodingHybridWide(i, 0, CRSF_CHANNEL_VALUE_1000);
 }
 
+// Known-good packets, nonces 4, 1, 2, 3 send the low bit of channels 0, 1, 2, 3
+void test_rrLsb_vectors()
+{
+    struct { uint32_t in[4]; uint8_t packed[4][5]; uint32_t out[4][4]; } const VECTORS[] = {
+        { {191, 191, 191, 191},
+          {{0}, {0}, {0}, {0}},
+          {{191, 191, 191, 191}, {191, 191, 191, 191}, {191, 191, 191, 191}, {191, 191, 191, 191}} },
+        { {1792, 1792, 1792, 1792},
+          {{0xBF, 0xB0, 0xB9, 0x49, 0x01}, {0xBF, 0xB0, 0xB9, 0x49, 0x01}, {0xBF, 0xB0, 0xB9, 0x49, 0x01}, {0xBF, 0xB0, 0xB9, 0x49, 0x01}},
+          {{1792, 1791, 1791, 1791}, {1792, 1792, 1791, 1791}, {1792, 1792, 1792, 1791}, {1792, 1792, 1792, 1792}} },
+        { {992, 992, 992, 992},
+          {{0x8F, 0xC4, 0x8A, 0xF6, 0xC1}, {0x8F, 0xC4, 0x8A, 0xF6, 0xC1}, {0x8F, 0xC4, 0x8A, 0xF6, 0xC1}, {0x8F, 0xC4, 0x8A, 0xF6, 0xC1}},
+          {{992, 991, 991, 991}, {992, 992, 991, 991}, {992, 992, 992, 991}, {992, 992, 992, 992}} },
+        { {192, 993, 1791, 524},
+          {{0x5F, 0xE7, 0xBC, 0x3C, 0x18}, {0x00, 0x0F, 0x5F, 0x97, 0x97}, {0x00, 0x0F, 0x5F, 0x97, 0x97}, {0x5F, 0xE7, 0xBC, 0x3C, 0x18}},
+          {{192, 993, 1791, 523}, {192, 993, 1791, 523}, {192, 993, 1791, 523}, {192, 993, 1791, 524}} },
+    };
+
+    OtaUpdateSerializers(smWideOr8ch, OTA4_PACKET_SIZE);
+    for (auto const &v : VECTORS)
+    {
+        uint32_t channelsIn[CRSF_NUM_CHANNELS] = {0};
+        memcpy(channelsIn, v.in, sizeof(v.in));
+        memset(ChannelData, 0, sizeof(ChannelData)); // the vectors start from 0, not UNSET
+        for (uint8_t ch = 0; ch < 4; ++ch)
+        {
+            static const uint8_t NONCE_FOR_CHANNEL[4] = { 4, 1, 2, 3 };
+            OTA_Packet_s pkt = {};
+            OtaNonce = NONCE_FOR_CHANNEL[ch];
+            OtaPackChannelData(&pkt, channelsIn, false);
+            TEST_ASSERT_EQUAL_UINT8_ARRAY(v.packed[ch], pkt.std.rc.ch.raw, 5);
+            OtaUnpackChannelData(&pkt, ChannelData);
+            TEST_ASSERT_EQUAL_UINT32_ARRAY(v.out[ch], ChannelData, 4);
+        }
+    }
+}
+
+// Out of range channels are limited to 1000us-2000us
+void test_rrLsb_clamp()
+{
+    uint32_t channelsIn[CRSF_NUM_CHANNELS] = { CRSF_CHANNEL_VALUE_EXT_MIN, CRSF_CHANNEL_VALUE_STD_MIN, CRSF_CHANNEL_VALUE_STD_MAX, CRSF_CHANNEL_VALUE_EXT_MAX };
+    OtaUpdateSerializers(smWideOr8ch, OTA4_PACKET_SIZE);
+    for (uint8_t nonce = 1; nonce <= 4; ++nonce)
+    {
+        OTA_Packet_s pkt = {};
+        OtaNonce = nonce;
+        OtaPackChannelData(&pkt, channelsIn, false);
+        OtaUnpackChannelData(&pkt, ChannelData);
+    }
+    uint32_t const expected[4] = { CRSF_CHANNEL_VALUE_1000, CRSF_CHANNEL_VALUE_1000, CRSF_CHANNEL_VALUE_2000, CRSF_CHANNEL_VALUE_2000 };
+    TEST_ASSERT_EQUAL_UINT32_ARRAY(expected, ChannelData, 4);
+}
+
+// Random movement with packet loss: never more than 1 off, never overshoots
+void test_rrLsb_loss()
+{
+    uint32_t channelsIn[CRSF_NUM_CHANNELS] = {0};
+    uint32_t prev[4];
+    bool first = true;
+    srand(1);
+    OtaUpdateSerializers(smWideOr8ch, OTA4_PACKET_SIZE);
+    for (uint32_t n = 0; n < 200000; ++n)
+    {
+        for (unsigned ch = 0; ch < 4; ++ch)
+        {
+            if (n == 0 || rand() % 50 == 0)
+                channelsIn[ch] = CRSF_CHANNEL_VALUE_1000 + rand() % 1602;
+            else
+            {
+                int const moved = (int)channelsIn[ch] + rand() % 5 - 2;
+                channelsIn[ch] = constrain(moved, CRSF_CHANNEL_VALUE_1000, CRSF_CHANNEL_VALUE_2000);
+            }
+        }
+        if (rand() % 10 < 7)
+            continue;
+        OTA_Packet_s pkt = {};
+        OtaNonce = n;
+        OtaPackChannelData(&pkt, channelsIn, false);
+        OtaUnpackChannelData(&pkt, ChannelData);
+        for (unsigned ch = 0; ch < 4; ++ch)
+        {
+            TEST_ASSERT_UINT_WITHIN(1, channelsIn[ch], ChannelData[ch]);
+            if (!first)
+            {
+                TEST_ASSERT_TRUE(ChannelData[ch] >= std::min(prev[ch], channelsIn[ch]));
+                TEST_ASSERT_TRUE(ChannelData[ch] <= std::max(prev[ch], channelsIn[ch]));
+            }
+            prev[ch] = ChannelData[ch];
+        }
+        first = false;
+    }
+}
+
+// Every channel of a still stick must become exact at every TLM ratio, with and without
+// every other packet being used for DataUl
+void test_rrLsb_stillExactAllTlmRatios()
+{
+    uint32_t const channelsIn[CRSF_NUM_CHANNELS] = { 992, 992, 992, 992 };
+    OtaUpdateSerializers(smWideOr8ch, OTA4_PACKET_SIZE);
+    for (unsigned tlm = 1; tlm <= 128; tlm *= 2)
+    {
+        for (unsigned dataUl = 0; dataUl <= 1; ++dataUl)
+        {
+            memset(ChannelData, 0, sizeof(ChannelData)); // UNSET would decode to 992 without any low bits
+            bool isDataUl = false;
+            for (unsigned nonce = 0; nonce < 64; ++nonce)
+            {
+                if (tlm != 1 && nonce % tlm == 0)
+                    continue;
+                isDataUl = dataUl && !isDataUl;
+                if (isDataUl)
+                    continue;
+                OTA_Packet_s pkt = {};
+                OtaNonce = nonce;
+                OtaPackChannelData(&pkt, channelsIn, false);
+                OtaUnpackChannelData(&pkt, ChannelData);
+            }
+            TEST_ASSERT_EQUAL_UINT32_ARRAY(channelsIn, ChannelData, 4);
+        }
+    }
+}
+
+// Every value must become exact when held, no matter which side it was approached from
+void test_rrLsb_everyValueHeldIsExact()
+{
+    for (auto const mode : { smWideOr8ch, smHybridOr16ch })
+    {
+        OtaUpdateSerializers(mode, OTA4_PACKET_SIZE);
+        for (uint32_t const from : { CRSF_CHANNEL_VALUE_1000, CRSF_CHANNEL_VALUE_2000 })
+        {
+            for (uint32_t val = CRSF_CHANNEL_VALUE_1000; val <= CRSF_CHANNEL_VALUE_2000; ++val)
+            {
+                uint32_t const channelsIn[CRSF_NUM_CHANNELS] = { val, val, val, val };
+                for (unsigned ch = 0; ch < 4; ++ch)
+                    ChannelData[ch] = from;
+                for (uint8_t nonce = 1; nonce <= 4; ++nonce)
+                {
+                    OTA_Packet_s pkt = {};
+                    OtaNonce = nonce;
+                    OtaPackChannelData(&pkt, channelsIn, false);
+                    OtaUnpackChannelData(&pkt, ChannelData);
+                }
+                TEST_ASSERT_EQUAL_UINT32_ARRAY(channelsIn, ChannelData, 4);
+            }
+        }
+    }
+}
+
+// 4x DVDA sends the same channels on nonces 4n+1 to 4n+4, so if all arrive every update is exact, even
+// when moving. Telemetry replaces the last packet of a group, leaving at most one channel 1 off
+void test_rrLsb_dvda4x()
+{
+    constexpr unsigned TLM = 128;
+    uint32_t channelsIn[CRSF_NUM_CHANNELS] = {0};
+    srand(2);
+    OtaUpdateSerializers(smWideOr8ch, OTA4_PACKET_SIZE);
+    for (unsigned group = 0; group < 6400; ++group)
+    {
+        for (unsigned ch = 0; ch < 4; ++ch)
+            channelsIn[ch] = CRSF_CHANNEL_VALUE_1000 + rand() % 1602;
+        bool hasTlm = false;
+        for (unsigned nonce = group * 4 + 1; nonce <= group * 4 + 4; ++nonce)
+        {
+            if (nonce % TLM == 0)
+            {
+                hasTlm = true;
+                continue;
+            }
+            OTA_Packet_s pkt = {};
+            OtaNonce = nonce;
+            OtaPackChannelData(&pkt, channelsIn, false);
+            OtaUnpackChannelData(&pkt, ChannelData);
+        }
+        unsigned inexact = 0;
+        for (unsigned ch = 0; ch < 4; ++ch)
+        {
+            TEST_ASSERT_UINT_WITHIN(1, channelsIn[ch], ChannelData[ch]);
+            inexact += channelsIn[ch] != ChannelData[ch];
+        }
+        TEST_ASSERT_LESS_OR_EQUAL(hasTlm ? 1 : 0, inexact);
+    }
+}
+
 // Airport packets carry a 6 bit (std) / 5 bit (full res) byte count, which can exceed the payload size
 static void test_unpackAirportCount(const uint8_t packetSize, const uint8_t maxPayload, const uint8_t maxCount)
 {
@@ -819,6 +1013,13 @@ int main(int argc, char **argv)
     RUN_TEST(test_encodingHybridWide_low);
     RUN_TEST(test_decodingHybridWide_AUX1);
     RUN_TEST(test_decodingHybridWide_AUXX_low);
+
+    RUN_TEST(test_rrLsb_vectors);
+    RUN_TEST(test_rrLsb_clamp);
+    RUN_TEST(test_rrLsb_loss);
+    RUN_TEST(test_rrLsb_stillExactAllTlmRatios);
+    RUN_TEST(test_rrLsb_everyValueHeldIsExact);
+    RUN_TEST(test_rrLsb_dvda4x);
 
     RUN_TEST(test_encodingFullresPowerLevels);
     RUN_TEST(test_encodingFullres8ch);
