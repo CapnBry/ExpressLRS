@@ -50,7 +50,7 @@ typedef struct {
 } PACKED OTA_LinkStats_s;
 
 typedef struct {
-    uint8_t raw[5]; // 4x 10-bit channels, see PackUInt11ToChannels4x10 for encoding (PackChannelsRrLsb for Hybrid/HybridWide)
+    uint8_t raw[5]; // 4x channels, see PackChannels4 for encoding
 } PACKED OTA_Channels_4x10;
 
 typedef struct {

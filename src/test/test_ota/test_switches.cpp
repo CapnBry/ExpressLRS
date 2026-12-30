@@ -103,7 +103,7 @@ void test_nToCrsf()
 // ------------------------------------------------
 // Test the hybrid8 encoding/decoding
 
-// Check the 5 analog bytes are RrLsb: 4x base 821 big-endian, with the low bit of one channel on top
+// Check the 5 analog bytes are RrLsb: 4x base 821 big-endian, with the low bit of one channel in the high bit
 // and the others rounded up or down before halving
 static void assertRrLsbPacked(uint32_t const *channels, uint8_t nonce, uint8_t const *actual)
 {
@@ -119,9 +119,10 @@ static void assertRrLsbPacked(uint32_t const *channels, uint8_t nonce, uint8_t c
         { 1, 1, 0, 0 }
     };
     TEST_ASSERT_LESS_THAN(8, nonce);
-    uint64_t packed = (channels[CHANNEL_FOR_NONCE[nonce]] - CRSF_CHANNEL_VALUE_STD_MIN) & 1;
+    uint64_t packed = 0;
     for (unsigned ch = 0; ch < 4; ++ch)
         packed = packed * 821 + (channels[ch] - CRSF_CHANNEL_VALUE_STD_MIN + ROUND_UP_FOR_NONCE[nonce][ch]) / 2;
+    packed |= (uint64_t)((channels[CHANNEL_FOR_NONCE[nonce]] - CRSF_CHANNEL_VALUE_STD_MIN) & 1) << 39;
     uint8_t expected[5];
     for (unsigned i = 0; i < 5; ++i)
         expected[i] = packed >> (8 * (4 - i));
@@ -566,6 +567,22 @@ void fullres_fillChannelData()
     ChannelData[13] = 0x5476 & 0b11111111111;
     ChannelData[14] = 0x98BA & 0b11111111111;
     ChannelData[15] = 0xDCFE & 0b11111111111;
+
+    // Full res is limited to the CRSF range
+    for (auto &ch : ChannelData)
+        ch = std::min(ch, (uint32_t)CRSF_CHANNEL_VALUE_EXT_MAX);
+}
+
+// Check 5 bytes of full res channels: 4x 10 bits big-endian, all rounded up before halving if the nonce has odd parity
+static void assertFullresPacked(uint32_t const *channels, uint8_t nonce, uint8_t const *actual)
+{
+    uint64_t packed = 0;
+    for (unsigned ch = 0; ch < 4; ++ch)
+        packed = (packed << 10) | ((channels[ch] + __builtin_parity(nonce)) / 2);
+    uint8_t expected[5];
+    for (unsigned i = 0; i < 5; ++i)
+        expected[i] = packed >> (8 * (4 - i));
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, actual, 5);
 }
 
 void test_encodingFullresPowerLevels()
@@ -609,20 +626,9 @@ void test_encodingFullres8ch()
     OtaPackChannelData(otaPktPtr, ChannelData, false);
 
     // Low 4ch (CH1-CH4)
-    uint8_t expected[5];
-    expected[0] = ((ChannelsIn[0] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[0] >> 1) >> 8) | ((ChannelsIn[1] >> 1) << 2);
-    expected[2] = ((ChannelsIn[1] >> 1) >> 6) | ((ChannelsIn[2] >> 1) << 4);
-    expected[3] = ((ChannelsIn[2] >> 1) >> 4) | ((ChannelsIn[3] >> 1) << 6);
-    expected[4] = ((ChannelsIn[3] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)], 5);
+    assertFullresPacked(&ChannelsIn[0], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)]);
     // High 4ch (CH5-CH8)
-    expected[0] = ((ChannelsIn[4] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[4] >> 1) >> 8) | ((ChannelsIn[5] >> 1) << 2);
-    expected[2] = ((ChannelsIn[5] >> 1) >> 6) | ((ChannelsIn[6] >> 1) << 4);
-    expected[3] = ((ChannelsIn[6] >> 1) >> 4) | ((ChannelsIn[7] >> 1) << 6);
-    expected[4] = ((ChannelsIn[7] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)], 5);
+    assertFullresPacked(&ChannelsIn[4], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)]);
 
     // Check the header bits
     TEST_ASSERT_EQUAL(PACKET_TYPE_RCDATA, otaPktPtr->full.rc.packetType);
@@ -647,41 +653,20 @@ void test_encodingFullres16ch()
     OtaSetFullResNextChannelSet(false);
 
     // ** PACKET ONE **
-    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // "destChannels4x10 must be zeroed"
+    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // must be zeroed before packing
     OtaPackChannelData(otaPktPtr, ChannelData, false);
     // Low 4ch (CH1-CH4)
-    uint8_t expected[5];
-    expected[0] = ((ChannelsIn[0] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[0] >> 1) >> 8) | ((ChannelsIn[1] >> 1) << 2);
-    expected[2] = ((ChannelsIn[1] >> 1) >> 6) | ((ChannelsIn[2] >> 1) << 4);
-    expected[3] = ((ChannelsIn[2] >> 1) >> 4) | ((ChannelsIn[3] >> 1) << 6);
-    expected[4] = ((ChannelsIn[3] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)], 5);
+    assertFullresPacked(&ChannelsIn[0], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)]);
     // High 4ch, includes AUX1 (CH5-CH8)
-    expected[0] = ((ChannelsIn[4] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[4] >> 1) >> 8) | ((ChannelsIn[5] >> 1) << 2);
-    expected[2] = ((ChannelsIn[5] >> 1) >> 6) | ((ChannelsIn[6] >> 1) << 4);
-    expected[3] = ((ChannelsIn[6] >> 1) >> 4) | ((ChannelsIn[7] >> 1) << 6);
-    expected[4] = ((ChannelsIn[7] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)], 5);
+    assertFullresPacked(&ChannelsIn[4], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)]);
 
     // ** PACKET TWO **
-    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // "destChannels4x10 must be zeroed"
+    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // must be zeroed before packing
     OtaPackChannelData(otaPktPtr, ChannelData, false);
     // Low 4ch (CH9-CH12)
-    expected[0] = ((ChannelsIn[8] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[8] >> 1) >> 8) | ((ChannelsIn[9] >> 1) << 2);
-    expected[2] = ((ChannelsIn[9] >> 1) >> 6) | ((ChannelsIn[10] >> 1) << 4);
-    expected[3] = ((ChannelsIn[10] >> 1) >> 4) | ((ChannelsIn[11] >> 1) << 6);
-    expected[4] = ((ChannelsIn[11] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)], 5);
+    assertFullresPacked(&ChannelsIn[8], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)]);
     // High 4ch (CH13-CH16)
-    expected[0] = ((ChannelsIn[12] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[12] >> 1) >> 8) | ((ChannelsIn[13] >> 1) << 2);
-    expected[2] = ((ChannelsIn[13] >> 1) >> 6) | ((ChannelsIn[14] >> 1) << 4);
-    expected[3] = ((ChannelsIn[14] >> 1) >> 4) | ((ChannelsIn[15] >> 1) << 6);
-    expected[4] = ((ChannelsIn[15] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)], 5);
+    assertFullresPacked(&ChannelsIn[12], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)]);
 }
 
 void test_encodingFullres12ch()
@@ -699,41 +684,20 @@ void test_encodingFullres12ch()
     OtaSetFullResNextChannelSet(false);
 
     // ** PACKET ONE **
-    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // "destChannels4x10 must be zeroed"
+    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // must be zeroed before packing
     OtaPackChannelData(otaPktPtr, ChannelData, false);
     // Low 4ch (CH1-CH4)
-    uint8_t expected[5];
-    expected[0] = ((ChannelsIn[0] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[0] >> 1) >> 8) | ((ChannelsIn[1] >> 1) << 2);
-    expected[2] = ((ChannelsIn[1] >> 1) >> 6) | ((ChannelsIn[2] >> 1) << 4);
-    expected[3] = ((ChannelsIn[2] >> 1) >> 4) | ((ChannelsIn[3] >> 1) << 6);
-    expected[4] = ((ChannelsIn[3] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)], 5);
+    assertFullresPacked(&ChannelsIn[0], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)]);
     // High 4ch (CH5-CH8)
-    expected[0] = ((ChannelsIn[4] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[4] >> 1) >> 8) | ((ChannelsIn[5] >> 1) << 2);
-    expected[2] = ((ChannelsIn[5] >> 1) >> 6) | ((ChannelsIn[6] >> 1) << 4);
-    expected[3] = ((ChannelsIn[6] >> 1) >> 4) | ((ChannelsIn[7] >> 1) << 6);
-    expected[4] = ((ChannelsIn[7] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)], 5);
+    assertFullresPacked(&ChannelsIn[4], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)]);
 
     // ** PACKET TWO **
-    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // "destChannels4x10 must be zeroed"
+    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // must be zeroed before packing
     OtaPackChannelData(otaPktPtr, ChannelData, false);
     // Low 4ch (CH1-CH4)
-    expected[0] = ((ChannelsIn[0] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[0] >> 1) >> 8) | ((ChannelsIn[1] >> 1) << 2);
-    expected[2] = ((ChannelsIn[1] >> 1) >> 6) | ((ChannelsIn[2] >> 1) << 4);
-    expected[3] = ((ChannelsIn[2] >> 1) >> 4) | ((ChannelsIn[3] >> 1) << 6);
-    expected[4] = ((ChannelsIn[3] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)], 5);
+    assertFullresPacked(&ChannelsIn[0], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chLow)]);
     // Other high 4ch (CH9-CH12)
-    expected[0] = ((ChannelsIn[8] >> 1) >> 0);
-    expected[1] = ((ChannelsIn[8] >> 1) >> 8) | ((ChannelsIn[9] >> 1) << 2);
-    expected[2] = ((ChannelsIn[9] >> 1) >> 6) | ((ChannelsIn[10] >> 1) << 4);
-    expected[3] = ((ChannelsIn[10] >> 1) >> 4) | ((ChannelsIn[11] >> 1) << 6);
-    expected[4] = ((ChannelsIn[11] >> 1) >> 2);
-    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)], 5);
+    assertFullresPacked(&ChannelsIn[8], OtaNonce, &TXdataBuffer[offsetof(OTA_Packet8_s, rc.chHigh)]);
 }
 
 void test_decodingFullres16chLow()
@@ -749,23 +713,132 @@ void test_decodingFullres16chLow()
     memcpy(ChannelsIn, ChannelData, sizeof(ChannelData));
     OtaUpdateSerializers(smHybridOr16ch, OTA8_PACKET_SIZE);
     OtaSetFullResNextChannelSet(false);
+    resetTestChannelData();
 
     // ** PACKET ONE **
-    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // "destChannels4x10 must be zeroed"
-    OtaPackChannelData(otaPktPtr, ChannelData, false);
+    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // must be zeroed before packing
+    OtaPackChannelData(otaPktPtr, ChannelsIn, false);
     OtaUnpackChannelData(otaPktPtr, ChannelData);
     for (unsigned ch=0; ch<8; ++ch)
     {
-        TEST_ASSERT_EQUAL(ChannelsIn[ch] & 0b11111111110, ChannelData[ch]);
+        TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[ch], ChannelData[ch]);
     }
 
     // ** PACKET TWO **
-    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // "destChannels4x10 must be zeroed"
-    OtaPackChannelData(otaPktPtr, ChannelData, false);
+    memset(TXdataBuffer, 0, sizeof(TXdataBuffer)); // must be zeroed before packing
+    OtaPackChannelData(otaPktPtr, ChannelsIn, false);
     OtaUnpackChannelData(otaPktPtr, ChannelData);
-    for (unsigned ch=9; ch<16; ++ch)
+    for (unsigned ch=8; ch<16; ++ch)
     {
-        TEST_ASSERT_EQUAL(ChannelsIn[ch] & 0b11111111110, ChannelData[ch]);
+        TEST_ASSERT_UINT_WITHIN(1, ChannelsIn[ch], ChannelData[ch]);
+    }
+}
+
+static void sendFullres(uint32_t const *channelsIn, uint8_t nonce)
+{
+    OTA_Packet_s pkt = {};
+    OtaNonce = nonce;
+    OtaPackChannelData(&pkt, channelsIn, false);
+    OtaUnpackChannelData(&pkt, ChannelData);
+}
+
+// Every value is within 1 after one packet, and exact after both roundings
+void test_fullres_everyValueHeldIsExact()
+{
+    OtaUpdateSerializers(smWideOr8ch, OTA8_PACKET_SIZE);
+    for (uint32_t val = CRSF_CHANNEL_VALUE_EXT_MIN; val <= CRSF_CHANNEL_VALUE_EXT_MAX; ++val)
+    {
+        uint32_t channelsIn[CRSF_NUM_CHANNELS];
+        for (auto &ch : channelsIn)
+            ch = val;
+        for (uint32_t const from : { CRSF_CHANNEL_VALUE_EXT_MIN, CRSF_CHANNEL_VALUE_EXT_MAX, CRSF_CHANNEL_VALUE_UNSET })
+        {
+            for (uint8_t const firstNonce : { 2, 3 }) // odd then even parity, and even then odd
+            {
+                for (auto &ch : ChannelData)
+                    ch = from;
+                sendFullres(channelsIn, firstNonce);
+                for (unsigned ch = 0; ch < 8; ++ch)
+                    TEST_ASSERT_UINT_WITHIN(1, val, ChannelData[ch]);
+                sendFullres(channelsIn, firstNonce ^ 1);
+                TEST_ASSERT_EQUAL_UINT32_ARRAY(channelsIn, ChannelData, 8);
+            }
+        }
+    }
+    // Over the max is limited to it
+    uint32_t channelsIn[CRSF_NUM_CHANNELS];
+    for (auto &ch : channelsIn)
+        ch = CRSF_CHANNEL_VALUE_EXT_MAX + 1;
+    sendFullres(channelsIn, 2);
+    sendFullres(channelsIn, 3);
+    TEST_ASSERT_EQUAL(CRSF_CHANNEL_VALUE_EXT_MAX, ChannelData[0]);
+}
+
+// Packets needed for all still channels to become exact in 8ch, 12ch and 16ch mode, from every starting nonce,
+// at every TLM ratio, with and without every other packet being used for DataUl
+void test_fullres_stillExactAllTlmRatios()
+{
+    uint32_t channelsIn[CRSF_NUM_CHANNELS];
+    for (unsigned ch = 0; ch < CRSF_NUM_CHANNELS; ++ch)
+        channelsIn[ch] = 991 + ch; // even and odd
+    for (auto const mode : { smWideOr8ch, sm12ch, smHybridOr16ch })
+    {
+        OtaUpdateSerializers(mode, OTA8_PACKET_SIZE);
+        unsigned const numChannels = (mode == smWideOr8ch) ? 8 : (mode == sm12ch) ? 12 : 16;
+        for (unsigned tlm = 1; tlm <= 128; tlm *= 2)
+        {
+            for (unsigned dataUl = 0; dataUl <= 1; ++dataUl)
+            {
+                // 12ch and 16ch only have some of the channels in every other packet
+                unsigned const maxPackets = (mode == smWideOr8ch) ? 4 : 2 * ((tlm == 4 && dataUl) ? 7 : 4);
+                for (unsigned start = 0; start < 256; ++start)
+                {
+                    for (uint32_t const from : { CRSF_CHANNEL_VALUE_EXT_MIN, CRSF_CHANNEL_VALUE_EXT_MAX })
+                    {
+                        for (auto &ch : ChannelData)
+                            ch = from;
+                        bool isDataUl = true;
+                        unsigned received = 0;
+                        for (unsigned nonce = start; received < maxPackets; ++nonce)
+                        {
+                            if (tlm != 1 && nonce % tlm == 0)
+                                continue;
+                            isDataUl = dataUl && !isDataUl;
+                            if (isDataUl)
+                                continue;
+                            sendFullres(channelsIn, nonce);
+                            ++received;
+                        }
+                        for (unsigned ch = 0; ch < numChannels; ++ch)
+                        {
+                            if (ch != 13 || mode == smHybridOr16ch) // 8ch and 12ch have the arm status there
+                                TEST_ASSERT_EQUAL(channelsIn[ch], ChannelData[ch]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Random movement with packet loss: never more than 1 off for the channels in the packet
+void test_fullres_loss()
+{
+    uint32_t channelsIn[CRSF_NUM_CHANNELS] = {0};
+    srand(3);
+    OtaUpdateSerializers(smWideOr8ch, OTA8_PACKET_SIZE);
+    for (uint32_t n = 0; n < 100000; ++n)
+    {
+        for (unsigned ch = 0; ch < 8; ++ch)
+        {
+            int const moved = (rand() % 50 == 0) ? rand() % 1985 : (int)channelsIn[ch] + rand() % 5 - 2;
+            channelsIn[ch] = constrain(moved, CRSF_CHANNEL_VALUE_EXT_MIN, CRSF_CHANNEL_VALUE_EXT_MAX);
+        }
+        if (rand() % 10 < 7)
+            continue;
+        sendFullres(channelsIn, n);
+        for (unsigned ch = 0; ch < 8; ++ch)
+            TEST_ASSERT_UINT_WITHIN(1, channelsIn[ch], ChannelData[ch]);
     }
 }
 
@@ -789,15 +862,15 @@ void test_rrLsb_vectors()
     struct { uint32_t in[4]; uint8_t packed[4][5]; uint32_t out[4][4]; } const VECTORS[] = {
         { {172, 172, 172, 172},
           {{0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00}, {0x00, 0x00, 0x00, 0x00, 0x00}},
-          {{172, 172, 172, 172}, {172, 172, 172, 172}, {172, 172, 172, 172}, {172, 172, 172, 172}} },
+          {{171, 172, 171, 171}, {172, 172, 172, 172}, {172, 172, 172, 172}, {172, 172, 172, 172}} },
         { {1811, 1811, 1811, 1811},
-          {{0xD3, 0x90, 0x77, 0xBB, 0x68}, {0xD3, 0x6F, 0x85, 0xFA, 0x9E}, {0xD3, 0x90, 0x77, 0xB8, 0x32}, {0xD3, 0x6F, 0x85, 0xFD, 0xD4}},
+          {{0xE9, 0xC8, 0x36, 0xB9, 0x37}, {0xE9, 0xA7, 0x44, 0xF8, 0x6D}, {0xE9, 0xC8, 0x36, 0xB6, 0x01}, {0xE9, 0xA7, 0x44, 0xFB, 0xA3}},
           {{1811, 1811, 1811, 1811}, {1811, 1811, 1811, 1811}, {1811, 1811, 1811, 1811}, {1811, 1811, 1811, 1811}} },
         { {992, 992, 992, 992},
           {{0x34, 0xE4, 0x20, 0x81, 0x18}, {0x34, 0xE4, 0x20, 0x81, 0x18}, {0x34, 0xE4, 0x20, 0x81, 0x18}, {0x34, 0xE4, 0x20, 0x81, 0x18}},
           {{991, 992, 991, 991}, {992, 992, 992, 992}, {992, 992, 992, 992}, {992, 992, 992, 992}} },
         { {173, 993, 1810, 524},
-          {{0x69, 0xF9, 0xC0, 0x2A, 0xC7}, {0x00, 0x10, 0x8D, 0x6B, 0x02}, {0x00, 0x31, 0x7F, 0x28, 0x96}, {0x69, 0xD8, 0xCE, 0x6D, 0x33}},
+          {{0x80, 0x31, 0x7F, 0x28, 0x96}, {0x00, 0x10, 0x8D, 0x6B, 0x02}, {0x00, 0x31, 0x7F, 0x28, 0x96}, {0x80, 0x10, 0x8D, 0x6B, 0x02}},
           {{173, 993, 1809, 523}, {173, 993, 1810, 524}, {173, 993, 1810, 524}, {173, 993, 1810, 524}} },
     };
 
@@ -1051,6 +1124,9 @@ int main(int argc, char **argv)
     RUN_TEST(test_encodingFullres16ch);
     RUN_TEST(test_encodingFullres12ch);
     RUN_TEST(test_decodingFullres16chLow);
+    RUN_TEST(test_fullres_everyValueHeldIsExact);
+    RUN_TEST(test_fullres_stillExactAllTlmRatios);
+    RUN_TEST(test_fullres_loss);
 
     RUN_TEST(test_unpackAirportData_std_countBeyondPayload);
     RUN_TEST(test_unpackAirportData_full_countBeyondPayload);

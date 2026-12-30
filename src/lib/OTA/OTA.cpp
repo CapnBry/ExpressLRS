@@ -62,39 +62,47 @@ static inline uint8_t ICACHE_RAM_ATTR HybridWideNonceToSwitchIndex(uint8_t const
     return ((nonce & 0b111) + ((nonce >> 3) & 0b1)) % 8;
 }
 
-/******** RrLsb (round-robin LSB) ********/
-// All channels are sent every packet as half their value, limited to 988us-2012us and packed as a
-// base RRLSB_HALF_STEPS number. The spare bit carries the low bit of one channel, by nonce.
-// The other channels are rounded down or up before halving, also by nonce. Each way narrows the value
-// to a different pair of neighbours, which only have the true value in common.
-// Max range that fits is 1721 values, e.g. 132-1852 (962.5us-2037.5us).
-#define RRLSB_CHANNELS       4
-#define RRLSB_PACKED_LEN sizeof(OTA_Channels_4x10)
-#define RRLSB_HALF_STEPS ((CRSF_CHANNEL_VALUE_STD_MAX - CRSF_CHANNEL_VALUE_STD_MIN + 1) / 2 + 1)
-static_assert(RRLSB_PACKED_LEN == 5 && 2ULL * RRLSB_HALF_STEPS * RRLSB_HALF_STEPS * RRLSB_HALF_STEPS * RRLSB_HALF_STEPS <= (1ULL << 40),
+/******** 4 channels in 5 bytes ********/
+// All channels are sent as half their value, packed as a base CH4_STEPS number. They are rounded down or
+// up before halving, by nonce. Each way narrows the value to a different pair of neighbours, which only
+// have the true value in common.
+// Full res: CRSF_CHANNEL_VALUE_EXT_MIN to MAX, uses all 40 bits.
+// Hybrid/Wide, RrLsb (round-robin LSB): CRSF_CHANNEL_VALUE_STD_MIN to MAX, only needs 39 bits. The high
+// bit carries the low bit of one channel, by nonce.
+// Max RrLsb range that fits is 1721 values, e.g. 132-1852 (962.5us-2037.5us).
+#define CH4_CHANNELS        4
+#define CH4_PACKED_LEN      sizeof(OTA_Channels_4x10)
+#define CH4_STEPS_FULLRES   1024
+#define CH4_STEPS_RRLSB     ((CRSF_CHANNEL_VALUE_STD_MAX - CRSF_CHANNEL_VALUE_STD_MIN + 1) / 2 + 1)
+#define CH4_LOW_BIT         2 // Ch4Rounding() result: not rounded, the low bit is in the packet
+static_assert(CH4_PACKED_LEN == 5 && 1ULL * CH4_STEPS_RRLSB * CH4_STEPS_RRLSB * CH4_STEPS_RRLSB * CH4_STEPS_RRLSB <= (1ULL << 39),
     "RrLsb does not fit in 5 bytes");
+static_assert((CRSF_CHANNEL_VALUE_EXT_MAX - CRSF_CHANNEL_VALUE_EXT_MIN + 1) / 2 < CH4_STEPS_FULLRES, "Full res does not fit in 5 bytes");
 
-static inline uint8_t ICACHE_RAM_ATTR RrLsbNonceToChannel(uint8_t const nonce)
+/***
+ * @brief: How a channel is rounded before halving: 0 = down, 1 = up, CH4_LOW_BIT = down and the low bit is sent
+ ***/
+static inline uint8_t __attribute__((always_inline)) Ch4Rounding(uint8_t const nonce, uint8_t const ch)
 {
-    // Returns which channel has its low bit in this packet. Every group of 4 nonces, starting at 4n+1 to
-    // match DVDA, has all 4 channels. The order rotates so TLM and DataUl do not always take the same one.
-    uint8_t const slot = nonce - 1;
-    uint8_t const group = slot >> 2;
-    return (1 + slot + 3 * group) % RRLSB_CHANNELS;
-}
+    if (OtaIsFullRes)
+    {
+        // Parity of the nonce, as it changes often no matter if every, or every 2nd, 4th, ... nonce has the channel
+        uint8_t parity = nonce ^ (nonce >> 4);
+        parity ^= parity >> 2;
+        return (parity ^ (parity >> 1)) & 1;
+    }
 
-static inline uint8_t ICACHE_RAM_ATTR RrLsbRoundUp(uint8_t const nonce, uint8_t const ch)
-{
-    // Returns 1 if the channel is rounded up in this packet, 0 if down. It alternates every nonce, except
-    // it skips a beat each time the channel's low bit is sent. That way any 2 consecutive packets have the
-    // low bit or both roundings, and it still changes if only every other nonce is received (1:2 TLM).
+    // Every group of 4 nonces, starting at 4n+1 to match DVDA, has the low bit of all 4 channels. The order
+    // rotates so TLM and DataUl do not always take the same one.
+    // The rounding alternates every nonce, except it skips a beat each time the channel's low bit is sent. That
+    // way any 2 consecutive packets have the low bit or both roundings, and it still changes if only every
+    // other nonce is received (1:2 TLM).
     uint8_t const slot = nonce - 1;
-    uint8_t const group = slot >> 2;
-    uint8_t const slotInGroup = slot & 0b11;
-    uint8_t const lsbSlot = (ch + 3 + group) % RRLSB_CHANNELS; // the inverse of RrLsbNonceToChannel()
-    if (lsbSlot == slotInGroup)
-        return 0; // the low bit is in the packet
-    return (nonce + group + (lsbSlot < slotInGroup)) & 1;
+    uint8_t const lsbSlot = (ch + 3 + (slot >> 2)) & 0b11; // in this group
+    int const sinceLsb = slot - lsbSlot;
+    if ((sinceLsb & 0b11) == 0)
+        return CH4_LOW_BIT;
+    return (slot + (sinceLsb >> 2)) & 1;
 }
 
 #if defined(TARGET_TX) || defined(UNIT_TEST)
@@ -105,77 +113,46 @@ PackChannelData_t OtaPackChannelData;
 static uint32_t packetCnt;
 #endif
 
-/******** Decimate 11bit to 10bit functions ********/
-typedef uint32_t (*Decimate11to10_fn)(uint32_t ch11bit);
-
-static uint32_t ICACHE_RAM_ATTR Decimate11to10_Div2(uint32_t ch11bit)
-{
-    // Simple divide-by-2 to discard the bit
-    return ch11bit >> 1;
-}
-
 /***
- * @brief: Pack 4x 11-bit channel array into 4x 10 bit channel struct
- * @desc: Values are packed little-endianish such that bits A987654321 -> 87654321, 000000A9
- *        which is compatible with the 10-bit CRSF subset RC frame structure (0x17) in
- *        Betaflight, but depends on which decimate function is used if it is legacy or CRSFv3 10-bit
- *        destChannels4x10 must be zeroed before this call, the channels are ORed into it
+ * @brief: Pack 4x CRSF channels into 5 bytes, limited to the range of the current packet mode
+ * @param dest: must be zeroed before this call
  ***/
-static void ICACHE_RAM_ATTR PackUInt11ToChannels4x10(uint32_t const * const src, OTA_Channels_4x10 * const destChannels4x10, Decimate11to10_fn decimate)
+static void ICACHE_RAM_ATTR PackChannels4(uint32_t const * const src, OTA_Channels_4x10 * const dest)
 {
-    const unsigned DEST_PRECISION = 10; // number of bits for each dest, must be <SRC
-    uint8_t *dest = (uint8_t *)destChannels4x10;
-    *dest = 0;
-    unsigned destShift = 0;
-    for (unsigned ch=0; ch<4; ++ch)
+    uint32_t steps = CH4_STEPS_FULLRES;
+    uint32_t chMin = CRSF_CHANNEL_VALUE_EXT_MIN;
+    uint32_t chMax = CRSF_CHANNEL_VALUE_EXT_MAX;
+    if (!OtaIsFullRes)
     {
-        // Convert to DEST_PRECISION value
-        unsigned chVal = decimate(src[ch]);
-
-        // Put the low bits in any remaining dest capacity
-        *dest++ |= chVal << destShift;
-
-        // Shift the high bits down and place them into the next dest byte
-        unsigned srcBitsLeft = DEST_PRECISION - 8 + destShift;
-        *dest = chVal >> (DEST_PRECISION - srcBitsLeft);
-        // Next dest should be shifted up by the bits consumed
-        // if destShift == 8 then everything should reset for another set
-        // but this code only expects to do the 4 channels -> 5 bytes evenly
-        destShift = srcBitsLeft;
+        steps = CH4_STEPS_RRLSB;
+        chMin = CRSF_CHANNEL_VALUE_STD_MIN;
+        chMax = CRSF_CHANNEL_VALUE_STD_MAX;
     }
-}
+    uint8_t const nonce = OtaNonce;
+    uint8_t highBit = 0;
 
-/***
- * @brief: Pack 4x CRSF channels into 5 bytes with RrLsb, clamped to 988us-2012us
- ***/
-static void ICACHE_RAM_ATTR PackChannelsRrLsb(uint32_t const * const src, uint8_t const nonce, OTA_Channels_4x10 * const dest)
-{
-    uint8_t * const buf = dest->raw;
-    uint16_t vals[RRLSB_CHANNELS];
-    for (unsigned ch = 0; ch < RRLSB_CHANNELS; ++ch)
+    for (unsigned ch = 0; ch < CH4_CHANNELS; ++ch)
     {
         // Read src only once, it can be updated during this and constrain() is a macro
-        uint32_t const val = src[ch];
-        vals[ch] = constrain(val, CRSF_CHANNEL_VALUE_STD_MIN, CRSF_CHANNEL_VALUE_STD_MAX) - CRSF_CHANNEL_VALUE_STD_MIN;
-    }
+        uint32_t val = src[ch];
+        val = constrain(val, chMin, chMax) - chMin;
 
-    for (unsigned i = 0; i < RRLSB_PACKED_LEN - 1; ++i)
-    {
-        buf[i] = 0;
-    }
-    buf[RRLSB_PACKED_LEN - 1] = vals[RrLsbNonceToChannel(nonce)] & 1;
+        uint8_t const rounding = Ch4Rounding(nonce, ch);
+        if (rounding == CH4_LOW_BIT)
+            highBit = val << 7;
+        else
+            val += rounding;
 
-    for (unsigned ch = 0; ch < RRLSB_CHANNELS; ++ch)
-    {
-        // buf = buf * RRLSB_HALF_STEPS + (channel / 2, rounded down or up)
-        uint32_t carry = (vals[ch] + RrLsbRoundUp(nonce, ch)) >> 1;
-        for (int i = RRLSB_PACKED_LEN - 1; i >= 0; --i)
+        // dest = dest * steps + (val / 2)
+        uint32_t carry = val >> 1;
+        for (int i = CH4_PACKED_LEN - 1; i >= 0; --i)
         {
-            carry += (uint32_t)buf[i] * RRLSB_HALF_STEPS;
-            buf[i] = (uint8_t)carry;
+            carry += dest->raw[i] * steps;
+            dest->raw[i] = carry;
             carry >>= 8;
         }
     }
+    dest->raw[0] |= highBit;
 }
 
 static void ICACHE_RAM_ATTR PackChannelDataHybridCommon(OTA_Packet4_s * const ota4, const uint32_t *channelData)
@@ -185,7 +162,7 @@ static void ICACHE_RAM_ATTR PackChannelDataHybridCommon(OTA_Packet4_s * const ot
     // Incremental packet counter for verification on the RX side, 32 bits shoved into CH1-CH4
     ota4->dbg_linkstats.packetNum = packetCnt++;
 #else
-    PackChannelsRrLsb(&channelData[0], OtaNonce, &ota4->rc.ch);
+    PackChannels4(&channelData[0], &ota4->rc.ch);
 
     // send armed status to receiver
     #if defined(UNIT_TEST)
@@ -328,8 +305,8 @@ static void ICACHE_RAM_ATTR GenerateChannelData8ch12ch(OTA_Packet8_s * const ota
         chSrcLow = 0;
         chSrcHigh = isHighAux ? 8 : 4;
     }
-    PackUInt11ToChannels4x10(&channelData[chSrcLow], &ota8->rc.chLow, &Decimate11to10_Div2);
-    PackUInt11ToChannels4x10(&channelData[chSrcHigh], &ota8->rc.chHigh, &Decimate11to10_Div2);
+    PackChannels4(&channelData[chSrcLow], &ota8->rc.chLow);
+    PackChannels4(&channelData[chSrcHigh], &ota8->rc.chHigh);
 #endif
 }
 
@@ -364,77 +341,52 @@ static bool OtaChannelDataComplete;
 uint32_t debugRcvrLinkstatsPacketId;
 #else
 
-static void UnpackChannels4x10ToUInt11(OTA_Channels_4x10 const * const srcChannels4x10, uint32_t * const dest)
-{
-    uint8_t const * const payload = (uint8_t const * const)srcChannels4x10;
-    constexpr unsigned numOfChannels = 4;
-    constexpr unsigned srcBits = 10;
-    constexpr unsigned dstBits = 11;
-    constexpr unsigned inputChannelMask = (1 << srcBits) - 1;
-    constexpr unsigned precisionShift = dstBits - srcBits;
-
-    // code from BetaFlight rx/crsf.cpp / bitpacker_unpack
-    uint8_t bitsMerged = 0;
-    uint32_t readValue = 0;
-    unsigned readByteIndex = 0;
-    for (uint8_t n = 0; n < numOfChannels; n++)
-    {
-        while (bitsMerged < srcBits)
-        {
-            uint8_t readByte = payload[readByteIndex++];
-            readValue |= ((uint32_t) readByte) << bitsMerged;
-            bitsMerged += 8;
-        }
-        //printf("rv=%x(%x) bm=%u\n", readValue, (readValue & channelMask), bitsMerged);
-        dest[n] = (readValue & inputChannelMask) << precisionShift;
-        readValue >>= srcBits;
-        bitsMerged -= srcBits;
-    }
-}
-
 /***
- * @brief: Unpack 5 bytes from PackChannelsRrLsb() into 4x CRSF channels
- * @param channels: must still hold the previous values, they supply the low bits already received
+ * @brief: Unpack 5 bytes from PackChannels4() into 4x CRSF channels
+ * @param channels: must still hold the previous values, they supply what this packet does not have
  ***/
-static void ICACHE_RAM_ATTR UnpackChannelsRrLsb(OTA_Channels_4x10 const * const src, uint8_t const nonce, uint32_t * const channels)
+static void ICACHE_RAM_ATTR UnpackChannels4(OTA_Channels_4x10 const * const src, uint32_t * const channels)
 {
-    uint8_t buf[RRLSB_PACKED_LEN];
-    uint16_t half[RRLSB_CHANNELS];
-
-    for (unsigned i = 0; i < RRLSB_PACKED_LEN; ++i)
+    uint32_t steps = CH4_STEPS_FULLRES;
+    int chMin = CRSF_CHANNEL_VALUE_EXT_MIN;
+    uint8_t const nonce = OtaNonce;
+    OTA_Channels_4x10 buf = *src;
+    uint8_t const highBit = buf.raw[0] >> 7;
+    if (!OtaIsFullRes)
     {
-        buf[i] = src->raw[i];
+        steps = CH4_STEPS_RRLSB;
+        chMin = CRSF_CHANNEL_VALUE_STD_MIN;
+        buf.raw[0] &= 0x7f;
     }
-    for (int ch = RRLSB_CHANNELS - 1; ch >= 0; --ch)
+
+    for (int ch = CH4_CHANNELS - 1; ch >= 0; --ch)
     {
-        // half = buf % RRLSB_HALF_STEPS, buf = buf / RRLSB_HALF_STEPS
+        // rem = buf % steps, buf = buf / steps
         uint32_t rem = 0;
-        for (unsigned i = 0; i < RRLSB_PACKED_LEN; ++i)
+        for (unsigned i = 0; i < CH4_PACKED_LEN; ++i)
         {
-            rem = (rem << 8) | buf[i];
-            buf[i] = (uint8_t)(rem / RRLSB_HALF_STEPS);
-            rem %= RRLSB_HALF_STEPS;
+            rem = (rem << 8) | buf.raw[i];
+            buf.raw[i] = rem / steps;
+            rem %= steps;
         }
-        half[ch] = rem;
-    }
 
-    // Only the low bit is left in buf
-    uint8_t const lsbCh = RrLsbNonceToChannel(nonce);
-    for (unsigned ch = 0; ch < RRLSB_CHANNELS; ++ch)
-    {
         // The true value is either low or low+1
-        uint32_t const low = 2 * half[ch] + CRSF_CHANNEL_VALUE_STD_MIN - RrLsbRoundUp(nonce, ch);
-        uint32_t val = channels[ch];
-        if (ch == lsbCh)
-            val = low + buf[RRLSB_PACKED_LEN - 1];
-        else if (val < low)
-            val = low;
-        else if (val > low + 1) // includes CRSF_CHANNEL_VALUE_UNSET
-            val = low + 1;
-        // else keep the previous value, if it was the other rounding then this is now exact
-
-        // Rounding up at either end of the range has one candidate outside of it
-        channels[ch] = constrain(val, CRSF_CHANNEL_VALUE_STD_MIN, CRSF_CHANNEL_VALUE_STD_MAX);
+        int low = 2 * rem + chMin;
+        int val = channels[ch];
+        uint8_t const rounding = Ch4Rounding(nonce, ch);
+        if (rounding == CH4_LOW_BIT)
+            val = low + highBit;
+        else
+        {
+            // Keep the previous value if possible, if it was the other rounding then this is now exact. If the previous
+            // value was outside of the range, this can be 1 outside of it until the next rounding or low bit.
+            low -= rounding;
+            if (val < low)
+                val = low;
+            else if (val > low + 1) // includes CRSF_CHANNEL_VALUE_UNSET
+                val = low + 1;
+        }
+        channels[ch] = val;
     }
 }
 #endif /* !DEBUG_RCVR_LINKSTATS */
@@ -446,7 +398,7 @@ static void ICACHE_RAM_ATTR UnpackChannelDataHybridCommon(OTA_Packet4_s const * 
 #if defined(DEBUG_RCVR_LINKSTATS)
     debugRcvrLinkstatsPacketId = ota4->dbg_linkstats.packetNum;
 #else
-    UnpackChannelsRrLsb(&ota4->rc.ch, OtaNonce, channelData);
+    UnpackChannels4(&ota4->rc.ch, channelData);
     channelData[4] = BIT_to_CRSF(isArmed);
     // Copy the armed flag into CH14/AUX10 for consistency with fullres
     channelData[13] = channelData[4];
@@ -562,8 +514,8 @@ bool ICACHE_RAM_ATTR UnpackChannelData8ch(OTA_Packet_s const * const otaPktPtr, 
 
     // Analog channels packed 10bit covering the entire CRSF extended range (i.e. not just 988-2012)
     // ** Different than the 10bit encoding in Hybrid/Wide mode **
-    UnpackChannels4x10ToUInt11(&ota8->rc.chLow, &channelData[chDstLow]);
-    UnpackChannels4x10ToUInt11(&ota8->rc.chHigh, &channelData[chDstHigh]);
+    UnpackChannels4(&ota8->rc.chLow, &channelData[chDstLow]);
+    UnpackChannels4(&ota8->rc.chHigh, &channelData[chDstHigh]);
 #endif
     // Restore the uplink_TX_Power range 0-7 -> 1-8
     linkStats.uplink_TX_Power = constrain(ota8->rc.uplinkPower + 1, 1, 8);
